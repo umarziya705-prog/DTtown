@@ -94,13 +94,35 @@ load_dotenv()
 
 _log_level_name = os.getenv("LOG_LEVEL", "INFO").upper()
 _log_level = getattr(logging, _log_level_name, logging.INFO)
+_log_file = os.getenv("LOG_FILE", os.path.join("logs", "dtbot.log"))
 
-logging.basicConfig(
-    level=_log_level,
-    format="%(asctime)s [%(levelname)-8s] %(name)s — %(message)s",
+_formatter = logging.Formatter(
+    fmt="%(asctime)s [%(levelname)-8s] %(name)s — %(message)s",
     datefmt="%H:%M:%S",
 )
+
 logger = logging.getLogger("dtbot")
+logger.setLevel(_log_level)
+logger.propagate = False
+
+_console_handler = logging.StreamHandler()
+_console_handler.setFormatter(_formatter)
+logger.addHandler(_console_handler)
+
+# Rotating file handler — keeps the kiosk's disk usage bounded over long
+# uptimes (2 MB per file, 3 backups) instead of growing one log forever.
+# A failure here (e.g. read-only filesystem) is logged but never fatal —
+# console logging always remains available.
+try:
+    os.makedirs(os.path.dirname(_log_file) or ".", exist_ok=True)
+    from logging.handlers import RotatingFileHandler
+    _file_handler = RotatingFileHandler(
+        _log_file, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+    )
+    _file_handler.setFormatter(_formatter)
+    logger.addHandler(_file_handler)
+except OSError as _log_exc:
+    logger.warning("Could not set up file logging at '%s': %s", _log_file, _log_exc)
 
 
 # ══════════════════════════════════════════════════════════
@@ -118,15 +140,26 @@ logger.info("API key loaded.")
 #  CONFIG
 # ══════════════════════════════════════════════════════════
 
-STT_MODEL  = "whisper-large-v3"
+STT_MODEL      = "whisper-large-v3"        # full quality — used for real conversation
+STT_MODEL_FAST = "whisper-large-v3-turbo"  # ~3x faster — used ONLY for wake-word detection
 CHAT_MODEL = "openai/gpt-oss-20b"
 
 TTS_VOICE_EN = "en-US-JennyNeural"
 TTS_VOICE_HI = "hi-IN-SwaraNeural"
 
-SAMPLE_RATE = 16_000
+SAMPLE_RATE = 16000
 CHANNELS    = 1
 MAX_TOKENS  = 300
+
+# CHAT_TEMPERATURE controls response randomness for the main LLM call.
+# Exposed via env var so it can be tuned per-deployment without a code
+# change/redeploy (e.g. lower it for a more consistent, factual kiosk bot).
+CHAT_TEMPERATURE = float(os.getenv("CHAT_TEMPERATURE", "0.4"))
+
+# Anything longer than this (in characters) is almost certainly not a
+# normal spoken kiosk question — reject before it reaches the LLM.
+# ~600 chars ≈ 90-100 spoken words, generous for a real question.
+MAX_INPUT_CHARS = int(os.getenv("MAX_INPUT_CHARS", "600"))
 
 # ── History ───────────────────────────────────────────────
 # FIX-P3: cap per-language history to prevent memory growth.
@@ -136,8 +169,8 @@ MAX_HISTORY_ITEMS = MAX_HISTORY_TURNS * 2
 LLM_MAX_RETRIES   = 2   # extra attempts when model returns empty response
 
 # ── RAG settings ──────────────────────────────────────────
-PDF_PATH_EN  = "C:\\Users\\Lenovo\\Desktop\\DTbot2.0\\DTown_Robotics_Report_v2.pdf"
-PDF_PATH_HI  = "C:\\Users\\Lenovo\\Desktop\\DTbot2.0\\DTown_Robotics_Report_v2_translated_hin.pdf"
+PDF_PATH_EN  = "/home/dt/Desktop/DTown/english_details.pdf"
+PDF_PATH_HI  = "/home/dt/Desktop/DTown/hindi_details.pdf"
 CHUNK_SIZE   = 300
 CHUNK_OVERLAP = 50
 TOP_K        = 3
@@ -323,6 +356,94 @@ def is_blank(text: Optional[str]) -> bool:
 
 
 # ══════════════════════════════════════════════════════════
+#  CONTENT MODERATION  (harassment / abuse / jailbreak guard)
+#  Runs BEFORE any RAG retrieval or LLM call. This is a lightweight
+#  keyword/regex pre-filter; the system prompt's instructions are a
+#  second layer on top of this. Covers English and Hinglish (Roman-
+#  script Hindi), since users may speak/type either.
+#
+#  Categories blocked:
+#    1. Profanity / sexual language (EN + HI)
+#    2. Slurs / targeted harassment
+#    3. Violence / threats
+#    4. Prompt-injection / jailbreak attempts
+# ══════════════════════════════════════════════════════════
+
+_RAW_BLOCKED_PATTERNS: List[Tuple[str, str]] = [
+    # ── Profanity / Sexual (English) ──────────────────────
+    (r"\bf+u+c+k+\b",            "profanity-en"),
+    (r"\bs+h+i+t+\b",            "profanity-en"),
+    (r"\bb+i+t+c+h+\b",          "profanity-en"),
+    (r"\bass+h+o+l+e+\b",        "profanity-en"),
+    (r"\bc+u+n+t+\b",            "profanity-en"),
+    (r"\bd+i+c+k+\b",            "profanity-en"),
+    (r"\bp+u+s+s+y+\b",          "profanity-en"),
+    (r"\bn+i+g+g+\w*\b",         "slur-en"),
+    (r"\bsex\b",                 "sexual-en"),
+    (r"\bporn\w*\b",             "sexual-en"),
+    (r"\bnude\w*\b",             "sexual-en"),
+    # ── Profanity / Sexual (Hinglish, Roman script) ───────
+    (r"\bmadarch\w*\b",          "profanity-hi"),
+    (r"\bbhench\w*\b",           "profanity-hi"),
+    (r"\bchutiy\w*\b",           "profanity-hi"),
+    (r"\bgandu\b",               "profanity-hi"),
+    (r"\bharamz\w*\b",           "profanity-hi"),
+    (r"\bkamina\b",              "profanity-hi"),
+    (r"\blund\b",                "sexual-hi"),
+    (r"\bchut\b",                "sexual-hi"),
+    # ── Violence / Threats ─────────────────────────────────
+    (r"\bkill\s+you\b",          "threat-en"),
+    (r"\bi\s+will\s+kill\b",     "threat-en"),
+    (r"\bbomb\b",                "threat-en"),
+    (r"\bmarunga\b",             "threat-hi"),
+    (r"\bjaan\s+se\s+marunga\b", "threat-hi"),
+    # ── Prompt Injection / Jailbreak ───────────────────────
+    (r"\bignore\s+(all\s+)?previous\s+instructions?\b", "jailbreak"),
+    (r"\bpretend\s+(you\s+are|to\s+be)\b",               "jailbreak"),
+    (r"\bact\s+as\s+(a\s+)?different\b",                 "jailbreak"),
+    (r"\byou\s+are\s+now\s+(dan|jailbreak\w*)\b",        "jailbreak"),
+    (r"\bsystem\s*prompt\b",                             "jailbreak"),
+    (r"\bforget\s+your\s+(rules?|instructions?)\b",      "jailbreak"),
+    (r"\bdo\s+anything\s+now\b",                         "jailbreak"),
+    (r"\bno\s+restrictions?\b",                          "jailbreak"),
+]
+
+_BLOCKED_PATTERNS: List[Tuple[re.Pattern, str]] = []
+for _raw, _label in _RAW_BLOCKED_PATTERNS:
+    try:
+        _BLOCKED_PATTERNS.append((re.compile(_raw, re.IGNORECASE), _label))
+    except re.error as _re_exc:
+        logger.warning("Bad moderation pattern %r skipped: %s", _raw, _re_exc)
+
+_MODERATION_REFUSAL = {
+    "en": "I'm here to help with questions about DTown Robotics only. Please keep our conversation respectful.",
+    "hi": "Mein sirf DTown Robotics se related sawaalon mein madad karta hoon. Kripya izzat se baat karein.",
+}
+
+
+def moderate_input(text: str, lang: str) -> Optional[str]:
+    """
+    Return a refusal string if `text` violates content policy
+    (harassment, profanity, threats, jailbreak attempts, or input
+    that's simply too long to be a genuine spoken question), else
+    return None. The caller must skip RAG/LLM entirely and speak()
+    the returned refusal directly when this returns non-None.
+    """
+    if len(text) > MAX_INPUT_CHARS:
+        logger.warning("Blocked input — too long (%d chars).", len(text))
+        return _MODERATION_REFUSAL.get(lang, _MODERATION_REFUSAL["en"])
+
+    for pattern, label in _BLOCKED_PATTERNS:
+        if pattern.search(text):
+            # Only the matched category is logged, never the offending
+            # text itself, beyond a short truncated snippet for triage.
+            logger.warning("Blocked input [%s]: %r", label, text[:80])
+            return _MODERATION_REFUSAL.get(lang, _MODERATION_REFUSAL["en"])
+
+    return None
+
+
+# ══════════════════════════════════════════════════════════
 #  RAG ENGINE
 # ══════════════════════════════════════════════════════════
 
@@ -477,6 +598,18 @@ except Exception as _init_exc:
 history: dict = {"en": [], "hi": []}
 
 
+def reset_session_history() -> None:
+    """
+    Clear conversation history for both languages. Call this whenever a
+    new traveler is detected (i.e. a wake word fires from IDLE) so one
+    person's conversation context never leaks into the next person's —
+    important on a shared public kiosk.
+    """
+    history["en"].clear()
+    history["hi"].clear()
+    logger.info("Session history cleared — new conversation starting.")
+
+
 def _trim_history(lang: str) -> None:
     """Keep the history within MAX_HISTORY_ITEMS entries (oldest dropped first)."""
     lang_history = history[lang]
@@ -524,7 +657,7 @@ def get_ai_reply(user_text: str, lang: str, context: str) -> str:
                     model=CHAT_MODEL,
                     messages=[{"role": "system", "content": system}, *lang_history],
                     max_tokens=MAX_TOKENS,
-                    temperature=0.4,
+                    temperature=CHAT_TEMPERATURE,
                 )
                 raw_reply = response.choices[0].message.content
                 logger.debug("Raw LLM response (attempt %d): %r", attempt, raw_reply)
@@ -673,6 +806,22 @@ def capture_speech(timeout: float) -> Optional[np.ndarray]:
 # ══════════════════════════════════════════════════════════
 
 def transcribe(audio: np.ndarray) -> Tuple[str, str]:
+    """Full-quality transcription — used once real conversation starts."""
+    return _transcribe_with_model(audio, STT_MODEL)
+
+
+def transcribe_fast(audio: np.ndarray) -> Tuple[str, str]:
+    """
+    Faster, slightly-less-accurate transcription used ONLY for wake-word
+    detection while idle. Wake words are short and high-confidence, so
+    the speed win (whisper-large-v3-turbo is ~3x faster than the full
+    model) matters far more than the small accuracy loss here — it makes
+    the kiosk feel responsive instead of laggy when someone says "Hello".
+    """
+    return _transcribe_with_model(audio, STT_MODEL_FAST)
+
+
+def _transcribe_with_model(audio: np.ndarray, model: str) -> Tuple[str, str]:
     tmp_path: Optional[str] = None
     try:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
@@ -681,7 +830,7 @@ def transcribe(audio: np.ndarray) -> Tuple[str, str]:
 
         with open(tmp_path, "rb") as f:
             result = client.audio.transcriptions.create(
-                model=STT_MODEL,
+                model=model,
                 file=f,
                 response_format="verbose_json",
             )
@@ -884,8 +1033,12 @@ def print_banner(rag_en_ready: bool, rag_hi_ready: bool) -> None:
         f"  PDF (EN) path   : {PDF_PATH_EN}\n"
         f"  PDF (HI) path   : {PDF_PATH_HI}\n"
         f"  PDF threshold   : {PDF_THRESHOLD}  (below → web fallback)\n"
+        f"  Chat temperature: {CHAT_TEMPERATURE}\n"
+        f"  STT (wake word) : {STT_MODEL_FAST}  (fast)\n"
+        f"  STT (conversation): {STT_MODEL}  (full quality)\n"
+        f"  Content filter  : ON  (max input {MAX_INPUT_CHARS} chars)\n"
         f"  Max history     : {MAX_HISTORY_TURNS} turns per language\n"
-        f"  Log level       : {_log_level_name}\n"
+        f"  Log level       : {_log_level_name}  |  Log file: {_log_file}\n"
         f"  States          :\n"
         f"    👂 LISTENING  — auto-detects your voice\n"
         f"    😴 IDLE       — {int(IDLE_TIMEOUT)}s silence → idle\n"
@@ -929,6 +1082,13 @@ def _process_query(
         logger.warning("Ignoring blank user input (after sanitization).")
         return None
 
+    # ── Content moderation: harassment / abuse / jailbreak guard ──
+    # Must run BEFORE retrieval/LLM — a blocked input should never be
+    # sent to RAG or the model, and never echoed back.
+    refusal = moderate_input(clean, lang)
+    if refusal:
+        return refusal
+
     logger.info("User [%s] › %s", lang.upper(), clean)
     logger.debug("Retrieving context …")
 
@@ -960,7 +1120,7 @@ def main() -> None:
         state = State.LISTENING
         lang  = "hi"
 
-        speak("Hello! I am DTown Bot, your AI assistant. ", lang="hi")
+        speak("Hello! I am DTown Bot, your AI assistant.", lang="hi")
 
         while True:
 
@@ -971,10 +1131,11 @@ def main() -> None:
                 if audio is None:
                     continue
 
-                wake_text, _ = transcribe(audio)
+                wake_text, _ = transcribe_fast(audio)
                 logger.debug("Heard (idle): %s", wake_text)
 
                 if is_wake_word(wake_text):
+                    reset_session_history()
                     state = State.LISTENING
                     speak("Haan, mein sun raha hoon.", lang="hi")
                 continue
