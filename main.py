@@ -960,7 +960,7 @@ def main() -> None:
         state = State.LISTENING
         lang  = "hi"
 
-        speak("Hello! I am DTown Bot, your AI assistant.", lang="hi")
+        speak("Hello! I am DTown Bot, your AI assistant. ", lang="hi")
 
         while True:
 
